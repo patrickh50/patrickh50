@@ -29,7 +29,8 @@ is the whole scope.
 ## Commands
 - Verify: `pwsh -File scripts\check.ps1` (must pass before "done"). It applies git's whitespace
   rules to changed and new files and parses every PowerShell and JSON file; there are no tests.
-  `-Hook` reads an edit-hook payload from stdin and parses only the edited files.
+  `-Hook` reads an edit-hook payload from stdin and parses only the edited files. If git can't
+  start or exits with an unexpected code, the gate stops with exit 2.
 - This repo has the standard's minimal set (PLAN 16 row 10): no init.ps1, hooks, launchers,
   board.ps1, notify.ps1 or handoff\ folder. Nothing runs the gate for you: run it after edits.
 - No local build or preview: GitHub renders README.md on the profile page after a push.
@@ -44,10 +45,15 @@ Patrick never runs git. Agents do every commit and push.
   - commits work another agent finished but left uncommitted. It does this only once that
     agent's result or HANDOFF.md entry says the work is done. The commit keeps the author's
     trailers and adds `Committed-by: <lead> (lead)` plus a `Co-authored-by:` line for the author.
-  - pushes to the GitHub `origin` **without asking**, once check.ps1 passes and a different
-    agent has reviewed the commits. The origin is public, so a push publishes. After each push
-    it records the pushed range in HANDOFF.md and tells Patrick.
   - keeps HANDOFF.md current.
+- This repo is **public**: every push publishes.
+  The lead pushes only when all three hold:
+  - the gate passes
+  - a different agent has reviewed
+  - **Patrick has approved that push**, in chat or through a standing approval at the top of
+    HANDOFF.md that covers it
+
+  Then the lead records the pushed range in HANDOFF.md.
 - Commit only after check.ps1 passes in the same command (`check.ps1; if ($LASTEXITCODE) {stop}`).
 - **Human gates: always ask Patrick first.** Ask one short question (this repo has no
   notify.ps1) and wait for a clear yes. A standing approval in HANDOFF.md counts as that yes only
@@ -77,5 +83,7 @@ claude (Claude Code) · copilot (Copilot CLI, lead) · codex (Codex CLI) · patr
   newest-first entry and commit it.
 - Edit only your own HANDOFF.md entries; never rewrite another agent's text.
 - Actions on the human-gate list (see "Commits, pushes and human gates") need patrick's
-  approval first. Routine commits, and pushes by the lead, do not.
+  approval first. So does every push, because this repo is public: the lead pushes only after
+  Patrick approves that push, in chat or through a standing approval in HANDOFF.md that covers
+  it. Routine commits need no approval.
 - Never read or print anything in secrets\ or .env; credentials come from environment variables.

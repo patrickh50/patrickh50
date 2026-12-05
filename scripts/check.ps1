@@ -5,7 +5,38 @@
 # -Hook = fast check after an edit: the whitespace check, plus a parse of the edited PowerShell
 #   and JSON files. An edit payload we can't read runs the full check.
 # Failure: exit 2 with details on stderr. A selected check whose prerequisite is missing FAILS.
+# Every git call runs through Invoke-Native: if git can't start or exits with an unexpected code,
+#   the gate stops with exit 2. It never trusts a stale exit code or an empty file list.
 param([switch]$Hook)
+
+# Writes the failures found so far plus this message to stderr, then exits 2 (finally still runs).
+function Stop-Gate([string]$Message) {
+  [Console]::Error.WriteLine((@(@($script:fail) + "check.ps1: $Message" | Where-Object { $_ }) -join "`n"))
+  exit 2
+}
+
+# Runs a native command; fails the gate (exit 2) if it can't start or exits with a code outside -Ok.
+function Invoke-Native {
+    param(
+        [Parameter(Mandatory)][string]$Exe,
+        [string[]]$ArgList = @(),
+        [int[]]$Ok = @(0),
+        [string]$What = "$Exe $($ArgList -join ' ')"
+    )
+    $PSNativeCommandUseErrorActionPreference = $false
+    $global:LASTEXITCODE = -1
+    try { $out = @(& $Exe @ArgList 2>&1) }
+    catch { Stop-Gate "$What could not start: $($_.Exception.Message)" }
+    $code = $global:LASTEXITCODE
+    $all = @($out | ForEach-Object { "$_" })
+    if ($code -notin $Ok) { Stop-Gate "$What failed (exit $code)$(if ($all) { ":`n" + ($all -join "`n") })" }
+    [pscustomobject]@{
+        Code  = $code
+        Lines = @($out | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | ForEach-Object { "$_" })
+        All   = $all
+    }
+}
+
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
@@ -64,28 +95,29 @@ try {
   } else {
     # Whitespace: git's rules (trailing blanks, space before tab, blank lines at EOF; CR at EOL is
     # fine) on tracked changes against HEAD, then on each new, not-ignored file. git skips binaries.
-    $out = & $git -C $root -c core.whitespace=cr-at-eol diff HEAD --check 2>&1 | Out-String
-    $c = $LASTEXITCODE
-    if ($c -ne 0) {
-      if ($c -lt 128 -and ($c -band 2)) { $fail += "whitespace (changes against HEAD):`n$out" }
-      else { $fail += "git diff HEAD --check failed (exit $c):`n$out" }
+    # diff HEAD --check: 0 clean, 2 problems (a failure even if git prints nothing), else an error.
+    $r = Invoke-Native $git -ArgList '-C', $root, '-c', 'core.whitespace=cr-at-eol', 'diff', 'HEAD', '--check' -Ok 0, 2
+    if ($r.Code -eq 2) { $fail += "whitespace (changes against HEAD, exit 2):`n" + ($r.All -join "`n") }
+    $nChanged = (Invoke-Native $git -ArgList '-C', $root, 'diff', 'HEAD', '--name-only').Lines.Count
+    # New, not-ignored files. git lists an untracked nested repo as "dir/": not a file, so skip it.
+    $listed = Split-Z (Invoke-Native $git -ArgList '-C', $root, 'ls-files', '-z', '--others', '--exclude-standard').Lines
+    $new = @()
+    foreach ($f in $listed) {
+      $full = Join-Path $root $f
+      if (Test-Path -LiteralPath $full -PathType Leaf) { $new += $f }
+      elseif (-not (Test-Path -LiteralPath $full -PathType Container)) { Stop-Gate "file listed by git is missing: $f" }
     }
-    $nChanged = @(& $git -C $root diff HEAD --name-only 2>$null).Count
-    $new = @(Split-Z (& $git -C $root ls-files -z --others --exclude-standard) |
-      Where-Object { Test-Path -LiteralPath (Join-Path $root $_) -PathType Leaf })
     foreach ($f in $new) {
-      $out = & $git -C $root -c core.whitespace=cr-at-eol diff --no-index --check -- /dev/null $f 2>&1 | Out-String
-      $c = $LASTEXITCODE
-      # --no-index exits 1 when the file differs from empty (normal); bit 2 means whitespace errors.
-      if ($c -ge 128 -or $c -lt 0) { $fail += "git diff --no-index --check failed on $f (exit $c):`n$out" }
-      elseif ($c -band 2) { $fail += "whitespace (new file $f):`n$out" }
+      # --no-index: 1 clean (the file differs from empty, even when empty), 3 problems, else an error.
+      $r = Invoke-Native $git -Ok 1, 3 -ArgList ('-C', $root, '-c', 'core.whitespace=cr-at-eol',
+        'diff', '--no-index', '--check', '--', '/dev/null', $f)
+      if ($r.Code -eq 3) { $fail += "whitespace (new file $f, exit 3):`n" + ($r.All -join "`n") }
     }
     $ok += "whitespace: $nChanged changed + $($new.Count) new files"
 
     if ($all) {
-      $out = & $git -C $root ls-files -z --cached --others --exclude-standard
-      if ($LASTEXITCODE -ne 0) { $fail += "git ls-files failed in $root (exit $LASTEXITCODE)" }
-      $repo = Split-Z $out
+      $repo = Split-Z (Invoke-Native $git -ArgList ('-C', $root, 'ls-files', '-z', '--cached', '--others',
+        '--exclude-standard')).Lines
       $psFiles = @($repo | Where-Object { $_ -match $psRx })
       $jsonFiles = @($repo | Where-Object { $_ -match '\.json$' })
     }
